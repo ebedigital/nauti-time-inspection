@@ -232,10 +232,183 @@ function validateFindings(){
  return true;
 }
 function prepareReport(){if(!validateFindings())return false;buildCompactPrint();persistDraft();return true;}
-// V4.4: Native Android/iOS/desktop print flow. No new window, iframe,
+// V4.5: Native Android/desktop print; real PDF share/save on iOS. No new window, iframe,
 // async PDF generation or synthetic download: the browser owns Save as PDF.
 // Keep window.print() inside the original user activation / tap.
+// V4.5: Real downloadable/shareable PDF for iOS, with native Android print preserved.
+function createNautiPdfBlob() {
+  const W=612,H=792, ML=29, MR=29, BOTTOM=29;
+  const enc=new TextEncoder();
+  const ascii=s=>enc.encode(String(s));
+  const parts=[], offsets=[0];
+  function pushObject(str, bytes) { parts.push({str,bytes}); return parts.length; }
+  const catalogId=pushObject(null), pagesId=pushObject(null);
+  const fontR=pushObject('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const fontB=pushObject('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>');
+  const img=document.querySelector('.cy-company-logo');
+  let imageId=0;
+  const src=img?.getAttribute('src')||'';
+  if (src.startsWith('data:image/jpeg;base64,')) {
+    const raw=atob(src.slice(src.indexOf(',')+1));
+    const b=new Uint8Array(raw.length);
+    for(let i=0;i<raw.length;i++)b[i]=raw.charCodeAt(i);
+    imageId=pushObject(null,b);
+  }
+  const pages=[];
+  let cmds=[], y=0;
+  const toLatin=s=>String(s??'').replace(/[\u2018\u2019]/g,"'").replace(/[\u2013\u2014]/g,'-').replace(/[\u2022]/g,'-').replace(/[\u00a0]/g,' ').replace(/[^\x20-\x7E]/g,'?');
+  const q=s=>toLatin(s).replace(/\\/g,'\\\\').replace(/\(/g,'\\(').replace(/\)/g,'\\)');
+  const txt=(s,x,baseline,size=7,bold=false,color='0 0 0')=>cmds.push(`BT /${bold?'FB':'FR'} ${size} Tf ${color} rg 1 0 0 1 ${x.toFixed(2)} ${baseline.toFixed(2)} Tm (${q(s)}) Tj ET`);
+  const line=(x1,y1,x2,y2,width=.35,color='.78 .78 .78')=>cmds.push(`${color} RG ${width} w ${x1} ${y1.toFixed(2)} m ${x2} ${y2.toFixed(2)} l S`);
+  const fillRect=(x,y,w,h,color)=>cmds.push(`${color} rg ${x} ${y.toFixed(2)} ${w} ${h.toFixed(2)} re f`);
+  const clean=s=>toLatin(s).replace(/\s+/g,' ').trim();
+  const maxChars=(width,size=7)=>Math.max(5,Math.floor(width/(size*.48)));
+  const wrap=(value,width,size=7)=>{
+    const out=[];const cap=maxChars(width,size);
+    for(const paragraph of String(value??'').split(/\n/)){
+      let current='';
+      for(const word0 of clean(paragraph).split(' ')){
+        if(!word0)continue;
+        let word=word0;
+        while(word.length>cap){if(current){out.push(current);current=''}out.push(word.slice(0,cap));word=word.slice(cap)}
+        if(!word)continue;
+        if(current && (current+' '+word).length>cap){out.push(current);current=word}else current=current?current+' '+word:word;
+      }
+      if(current)out.push(current);
+    }
+    return out.length?out:[''];
+  };
+  const allPages=[];
+  function addPage(){
+    if(cmds.length){allPages.push(cmds.join('\n'));}
+    cmds=[];
+    if(imageId){cmds.push(`q 185 0 0 33 ${ML} ${H-63} cm /Logo Do Q`)}
+    else {fillRect(ML,H-60,192,29,'0.1 0.1 0.1');txt('COMBINED YACHTING INC.',ML+8,H-42,12,true,'1 1 1');fillRect(ML+7,H-56,175,3,'.85 .09 .19')}
+    txt('NAUTI TIME - MONTHLY INSPECTION',390,H-41,7,false,'.33 .33 .33');
+    line(ML,H-66,W-MR,H-66,1.2,'.73 .12 .23');
+    y=H-77;
+  }
+  const ensure=h=>{if(y-h<BOTTOM) addPage()};
+  const writeWrapped=(value,x,width,size=7,bold=false,gap=9)=>{
+    const v=wrap(value,width,size);ensure(v.length*gap);
+    for(const t of v){txt(t,x,y-7,size,bold);y-=gap}
+  };
+  addPage();
+  txt('MONTHLY YACHT INSPECTION REPORT',ML,y-12,13,true);y-=22;
+  const date=clean(document.getElementById('date').value)||'Not Entered';
+  const inspector=clean(document.getElementById('inspector').value)||'Not Entered';
+  const completed=data.reduce((n,x,i)=>{const a=saved[i]||{};return n+(x.mode==='dual'?!!(a.Port&&a.STBD):x.mode==='reading'?!!clean(a.reading):!!a.Result)},0);
+  const findings=[];
+  data.forEach((x,i)=>{const a=saved[i]||{};for(const side of x.mode==='dual'?['Port','STBD']:x.mode==='single'?['Result']:[]){if(a[side]==='Not Satisfactory')findings.push({number:i+1,name:titleCaseLabel(x.name),side,priority:a['priority_'+side]||'Medium',issue:a['issue_'+side]||'Recommendation Pending'})}});
+  const status=completed===data.length?'COMPLETED':'DRAFT / INCOMPLETE';
+  txt(`Boat: Nauti Time    Date: ${date}    Inspector: ${inspector}`,ML,y-7,7.4,true);y-=12;
+  txt(`Checkpoints: ${data.length}    Completed: ${completed}    Findings: ${findings.length}    Status: ${status}`,ML,y-7,7.2);y-=13;
+  line(ML,y,W-MR,y,.6,'.42 .42 .42');y-=13;
+  txt('Findings & Recommendations',ML,y-8,9.2,true);y-=15;
+  if(!findings.length){txt('No Not Satisfactory findings recorded.',ML+7,y-7,7.2);y-=13;}
+  for(const f of findings){
+    const hdr=`#${f.number} ${f.name} - ${f.side==='Result'?'Inspection':f.side} - ${f.priority} Priority`;
+    const note=wrap(f.issue,W-2*ML-22,7.1);
+    ensure(17+note.length*9);
+    fillRect(ML,y-(14+note.length*9),2,12+note.length*9,'.77 .12 .22');
+    txt(hdr,ML+8,y-8,7.5,true);y-=12;
+    for(const v of note){txt(v,ML+9,y-7,7.1);y-=9}
+    y-=4;
+  }
+  const groups=[...new Set(data.map(x=>x.section))];
+  const col=[ML,ML+25,ML+245,ML+327,ML+409,W-MR];
+  function headers(){
+    fillRect(ML,y-15,W-ML-MR,15,'.94 .94 .94');
+    txt('#',col[0]+3,y-10,6.8,true);txt('INSPECTION ITEM',col[1]+4,y-10,6.8,true);
+    txt('PORT / RESULT',col[2]+4,y-10,6.2,true);txt('STARBOARD',col[3]+4,y-10,6.2,true);
+    txt('NOTES / RECOMMENDATIONS',col[4]+4,y-10,6.1,true);
+    y-=16;line(ML,y,W-MR,y,.35);
+  }
+  for(const group of groups){
+    const ids=data.map((x,i)=>x.section===group?i:-1).filter(i=>i>=0);
+    ensure(40);
+    line(ML,y,W-MR,y,.5,'.45 .45 .45');
+    txt(`${titleCaseLabel(group)} - ${ids.length} Checkpoints`,ML+3,y-11,8.1,true);y-=17;
+    headers();
+    for(const i of ids){
+      const x=data[i],a=saved[i]||{};
+      const result=s=>s||'-';
+      const p=x.mode==='dual'?result(a.Port):x.mode==='reading'?result(a.reading):result(a.Result);
+      const st=x.mode==='dual'?result(a.STBD):'';
+      const remarks=[];
+      for(const side of x.mode==='dual'?['Port','STBD']:x.mode==='single'?['Result']:[]){if(a[side]==='Not Satisfactory')remarks.push(`${side==='Result'?'Issue':side}: ${a['issue_'+side]||'Recommendation Pending'}`)}
+      if(a.notes)remarks.push(a.notes);
+      const columns=[wrap(titleCaseLabel(x.name),212,6.8),wrap(p,73,6.8),wrap(st,73,6.8),wrap(remarks.join(' | '),136,6.6)];
+      const n=Math.max(...columns.map(z=>z.length));
+      const ht=Math.max(13,n*8.2+5);
+      if(y-ht<BOTTOM){addPage();txt(`${titleCaseLabel(group)} (Continued)`,ML+3,y-10,8.1,true);y-=17;headers()}
+      for(let z=0;z<n;z++){
+        const base=y-9-z*8.2;
+        if(z===0)txt(String(i+1).padStart(2,'0'),col[0]+3,base,6.8);
+        const xx=[col[1]+4,col[2]+4,col[3]+4,col[4]+4];
+        for(let c=0;c<4;c++)if(columns[c][z])txt(columns[c][z],xx[c],base,c===3?6.6:6.8,false,(c===1||c===2)&&columns[c][z]==='Not Satisfactory'?'.67 .1 .19':'0 0 0');
+      }
+      y-=ht;line(ML,y,W-MR,y,.3,'.78 .78 .78');
+    }
+    y-=10;
+  }
+  const overall=document.getElementById('overallNotes');
+  if(overall && clean(overall.value)){
+    ensure(30);txt('Additional Notes',ML,y-9,8.6,true);y-=16;writeWrapped(overall.value,ML+5,W-2*ML-10,7.2);
+  }
+  if(cmds.length)allPages.push(cmds.join('\n'));
+  for(const stream of allPages){
+    const bytes=ascii(stream);
+    const sid=pushObject(null,bytes);
+    const pid=pushObject(null);
+    pages.push({sid,pid});
+  }
+  function bodyFor(id){
+    if(id===catalogId)return `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+    if(id===pagesId)return `<< /Type /Pages /Kids [${pages.map(p=>p.pid+' 0 R').join(' ')}] /Count ${pages.length} >>`;
+    if(id===imageId && imageId)return `<< /Type /XObject /Subtype /Image /Width 474 /Height 86 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${parts[id-1].bytes.length} >>`;
+    const pp=pages.find(p=>p.pid===id);
+    if(pp)return `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /FR ${fontR} 0 R /FB ${fontB} 0 R >> ${imageId?`/XObject << /Logo ${imageId} 0 R >>`:''} >> /Contents ${pp.sid} 0 R >>`;
+    return `<< /Length ${parts[id-1].bytes.length} >>`;
+  }
+  const blocks=[ascii('%PDF-1.4\n')];let cursor=blocks[0].length;
+  const put=b=>{blocks.push(b);cursor+=b.length};
+  for(let id=1;id<=parts.length;id++){
+    offsets[id]=cursor;put(ascii(`${id} 0 obj\n`));
+    const p=parts[id-1];
+    if(p.bytes){put(ascii(bodyFor(id)+'\nstream\n'));put(p.bytes);put(ascii('\nendstream\n'))}
+    else put(ascii(p.str||bodyFor(id)));
+    put(ascii('\nendobj\n'));
+  }
+  const xref=cursor;
+  put(ascii(`xref\n0 ${parts.length+1}\n0000000000 65535 f \n`));
+  for(let id=1;id<=parts.length;id++)put(ascii(String(offsets[id]).padStart(10,'0')+' 00000 n \n'));
+  put(ascii(`trailer\n<< /Size ${parts.length+1} /Root ${catalogId} 0 R >>\nstartxref\n${xref}\n%%EOF`));
+  return new Blob(blocks,{type:'application/pdf'});
+}
+function isIOSDevice(){return /iPad|iPhone|iPod/.test(navigator.userAgent)||(/Macintosh/.test(navigator.userAgent)&&navigator.maxTouchPoints>1)}
+async function iosSaveNautiPdf(){
+  if(!prepareReport())return;
+  const pdf=createNautiPdfBlob();
+  const date=(document.getElementById('date').value||'Inspection');
+  const name=`Nauti_Time_Monthly_Inspection_${date}.pdf`;
+  const file=new File([pdf],name,{type:'application/pdf'});
+  // iOS Safari: native share sheet can save an actual PDF in Files.
+  if(navigator.share && navigator.canShare && navigator.canShare({files:[file]})){
+    try {await navigator.share({files:[file],title:'Nauti Time Inspection PDF'});return}
+    catch(e){if(e.name==='AbortError')return;console.warn('iOS file sharing failed',e)}
+  }
+  // Fallback: open an actual PDF; iOS Share > Save to Files from preview.
+  const url=URL.createObjectURL(pdf);
+  const link=document.createElement('a');
+  link.href=url;link.target='_blank';link.rel='noopener';link.download=name;
+  document.body.appendChild(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),120000);
+  alert('If the PDF opens in Safari, tap Share and choose Save to Files.');
+}
+
 function generatePdfForDevice(){
+ if(isIOSDevice()){iosSaveNautiPdf();return;}
  if(!prepareReport())return;
  closeReportPreview();
  setMenu(false);
