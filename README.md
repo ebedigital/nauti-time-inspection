@@ -1,7 +1,3 @@
-# Nauti Time Monthly Inspection V4
+# Nauti Time Monthly Inspection V4.2
 
-Standalone Combined Yachting inspection app. Local browser drafts only; use Download Backup JSON to preserve and transfer completed data.
-
-Bottom of form: Preview and Generate PDF. In the browser print dialog select **Save as PDF**.
-
-Deploy using GitHub Pages: Settings > Pages > main > /(root).
+Mobile PDF fix: Generate PDF opens a printable report in a new browser tab on mobile, with a Print / Save as PDF action. On desktop, browser print remains direct. The report is still local-only and the inspector should export JSON backup.
